@@ -1,1 +1,44 @@
+name: Build iOS Dylib
 
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Download ldid
+      run: |
+        curl -sL https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64 -o /usr/local/bin/ldid
+        chmod +x /usr/local/bin/ldid
+
+    - name: Build Dylib using Clang
+      run: |
+        # យកទីតាំង iOS SDK
+        SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+        # Compile ទៅជា .dylib
+                clang -dynamiclib -arch arm64 -miphoneos-version-min=14.0 -isysroot $SDK_PATH -framework Foundation -framework WebKit Redirector.m fishhook.c -o Redirector.dylib
+        # Sign ដើម្បីឱ្យ iOS អានវាបាន
+        ldid -S Redirector.dylib
+
+    - name: Build Diagnostic Hook Dylib
+      run: |
+        SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+        clang -dynamiclib -arch arm64 -miphoneos-version-min=14.0 -fobjc-arc -isysroot "$SDK_PATH" \
+          -framework Foundation -lcommonCrypto debug_hook.m fishhook.c -o debug_hook.dylib
+        ldid -S debug_hook.dylib
+
+    - name: Upload Dylib
+      uses: actions/upload-artifact@v4
+      with:
+        name: Redirector-Dylib
+        path: Redirector.dylib
+
+    - name: Upload Diagnostic Hook Dylib
+      uses: actions/upload-artifact@v4
+      with:
+        name: ROS-Client-Diagnostic-Hook
+        path: debug_hook.dylib
