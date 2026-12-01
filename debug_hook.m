@@ -408,7 +408,7 @@ static BOOL installBinaryHooks(void) {
 __attribute__((constructor))
 static void initialize_debug_hook(void) {
     @autoreleasepool {
-        diagWrite([NSString stringWithFormat:@"%@ loaded; output=%@", kDiagBuild,
+        diagWrite([NSString stringWithFormat:@"%s loaded; output=%@", kDiagBuild,
                    [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
                     stringByAppendingPathComponent:@"client_diag.log"] ?: @"Documents/client_diag.log"]);
         struct rebinding rebinding = {
