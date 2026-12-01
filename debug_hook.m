@@ -14,9 +14,10 @@
 #import <string.h>
 #import "fishhook.h"
 
-// DIAG_001 is pinned to the exact 2022 iOS client currently in the workspace.
-// The UUID guard below prevents applying these internal-code RVAs to another build.
-static const char *const kDiagBuild = "DIAG_001_ROS_IOS_2022";
+// DIAG_002 validates the code at every hook site. Sideloading may rewrite
+// LC_UUID, so UUID is informational; these instruction signatures are the
+// required build guard before any internal RVA hook is installed.
+static const char *const kDiagBuild = "DIAG_003_RSA_KEY_ROS_IOS_2022";
 static const uint8_t kExpectedClientUUID[16] = {
     0x43, 0x17, 0x78, 0x11, 0x76, 0x7c, 0x31, 0x59,
     0x82, 0x00, 0xee, 0xc0, 0x13, 0xa1, 0x13, 0x98
@@ -25,6 +26,27 @@ static const uint8_t kExpectedClientUUID[16] = {
 static const uintptr_t kLoginHandlerOnLoginReplyRVA = 0x008a83f8;
 static const uintptr_t kEncryptionFilterInitKeyStringRVA = 0x0091c2e0;
 static const uintptr_t kEncryptionFilterInitKeyRawRVA = 0x0091c448;
+// PublicKeyCipher::setKey(const std::string &) in the matching 2022 client.
+static const uintptr_t kPublicKeyCipherSetKeyRVA = 0x00927a20;
+static const uint8_t kLoginReplyPrologue[] = {
+    0xff, 0x83, 0x03, 0xd1, 0xfa, 0x67, 0x09, 0xa9,
+    0xf8, 0x5f, 0x0a, 0xa9, 0xf6, 0x57, 0x0b, 0xa9
+};
+static const uint8_t kInitKeyStringPrologue[] = {
+    0xff, 0x43, 0x01, 0xd1, 0xf8, 0x5f, 0x01, 0xa9,
+    0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9,
+    0xfd, 0x7b, 0x04, 0xa9, 0xfd, 0x03, 0x01, 0x91
+};
+static const uint8_t kInitKeyRawPrologue[] = {
+    0xff, 0x43, 0x01, 0xd1, 0xf8, 0x5f, 0x01, 0xa9,
+    0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9,
+    0xfd, 0x7b, 0x04, 0xa9, 0xfd, 0x03, 0x01, 0x91,
+    0x1f, 0x08, 0x00, 0xb9
+};
+static const uint8_t kPublicKeySetKeyPrologue[] = {
+    0xff, 0x03, 0x01, 0xd1, 0xf6, 0x57, 0x01, 0xa9,
+    0xf4, 0x4f, 0x02, 0xa9, 0xfd, 0x7b, 0x03, 0xa9
+};
 static const size_t kArm64PatchSize = 16;
 
 static os_unfair_lock gFileLock = OS_UNFAIR_LOCK_INIT;
@@ -43,6 +65,7 @@ static ssize_t (*gOriginalRecvfrom)(int, void *, size_t, int, struct sockaddr *,
 static void (*gOriginalOnLoginReply)(void *, void *);
 static void (*gOriginalInitKeyString)(void *, const void *);
 static void (*gOriginalInitKeyRaw)(void *, uint32_t, const void *);
+static BOOL (*gOriginalPublicKeySetKey)(void *, const void *);
 
 static void diagWrite(NSString *message) {
     @autoreleasepool {
@@ -86,6 +109,18 @@ static NSString *keyFingerprint(const void *key, uint32_t length) {
     return hexBytes(digest, 6); // Same 12-hex-character prefix used by LoginApp.
 }
 
+static const struct mach_header_64 *findMainExecutableHeader(void) {
+    uint32_t imageCount = _dyld_image_count();
+    for (uint32_t index = 0; index < imageCount; ++index) {
+        const struct mach_header *candidate = _dyld_get_image_header(index);
+        if (candidate && candidate->magic == MH_MAGIC_64 &&
+            candidate->filetype == MH_EXECUTE) {
+            return (const struct mach_header_64 *)candidate;
+        }
+    }
+    return NULL;
+}
+
 static BOOL clientUUIDMatches(const struct mach_header_64 *header) {
     if (!header || header->magic != MH_MAGIC_64 || header->filetype != MH_EXECUTE) return NO;
     const uint8_t *cursor = (const uint8_t *)(header + 1);
@@ -100,6 +135,16 @@ static BOOL clientUUIDMatches(const struct mach_header_64 *header) {
         cursor += cmd->cmdsize;
     }
     return NO;
+}
+
+static BOOL hookPrologueMatches(const struct mach_header_64 *header,
+                                uintptr_t rva,
+                                const uint8_t *expected,
+                                size_t expectedLength) {
+    if (!header || !expected || expectedLength == 0 ||
+        (uintptr_t)header > UINTPTR_MAX - rva) return NO;
+    const uint8_t *target = (const uint8_t *)((uintptr_t)header + rva);
+    return memcmp(target, expected, expectedLength) == 0;
 }
 
 static void writeAbsoluteBranch(uint8_t out[kArm64PatchSize], uintptr_t destination) {
@@ -274,12 +319,75 @@ static void diagInitKeyString(void *self, const void *stringObject) {
     }
 }
 
+static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
+    @autoreleasepool {
+        const uint8_t *object = (const uint8_t *)stringObject;
+        const uint8_t *keyBytes = NULL;
+        size_t keyLength = 0;
+        if (object) {
+            int8_t marker = 0;
+            memcpy(&marker, object + 0x17, sizeof(marker));
+            if (marker < 0) {
+                // The inspected ARM64 setKey body loads the long-string data
+                // pointer from object[0] and its byte length from object[8].
+                memcpy(&keyBytes, object, sizeof(keyBytes));
+                memcpy(&keyLength, object + 8, sizeof(keyLength));
+            } else {
+                keyLength = (uint8_t)marker;
+                keyBytes = object;
+            }
+        }
+
+        if (keyBytes && keyLength > 0 && keyLength <= 1024) {
+            uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {0};
+            CC_SHA256(keyBytes, (CC_LONG)keyLength, digest);
+            diagWrite([NSString stringWithFormat:
+                @"PublicKeyCipher::setKey input length=%zu sha256=%@ bytes_hex=%@",
+                keyLength, hexBytes(digest, sizeof(digest)), hexBytes(keyBytes, keyLength)]);
+        } else {
+            diagWrite([NSString stringWithFormat:
+                @"PublicKeyCipher::setKey input unavailable length=%zu object_prefix=%@",
+                keyLength, object ? hexBytes(object, 24) : @"null"]);
+        }
+
+        BOOL result = gOriginalPublicKeySetKey
+            ? gOriginalPublicKeySetKey(self, stringObject) : NO;
+        diagWrite([NSString stringWithFormat:
+            @"PublicKeyCipher::setKey result=%d", result ? 1 : 0]);
+        return result;
+    }
+}
+
 static BOOL installBinaryHooks(void) {
-    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
-    if (!clientUUIDMatches(header)) {
-        diagWrite(@"binary UUID mismatch; internal RVA hooks skipped (recvfrom diagnostics remain active)");
+    const struct mach_header_64 *header = findMainExecutableHeader();
+    if (!header) {
+        diagWrite(@"main executable image not found; internal RVA hooks skipped");
         return NO;
     }
+
+    BOOL uuidMatches = clientUUIDMatches(header);
+    BOOL loginReplyMatches = hookPrologueMatches(
+        header, kLoginHandlerOnLoginReplyRVA,
+        kLoginReplyPrologue, sizeof(kLoginReplyPrologue));
+    BOOL initStringMatches = hookPrologueMatches(
+        header, kEncryptionFilterInitKeyStringRVA,
+        kInitKeyStringPrologue, sizeof(kInitKeyStringPrologue));
+    BOOL initRawMatches = hookPrologueMatches(
+        header, kEncryptionFilterInitKeyRawRVA,
+        kInitKeyRawPrologue, sizeof(kInitKeyRawPrologue));
+    BOOL publicKeySetMatches = hookPrologueMatches(
+        header, kPublicKeyCipherSetKeyRVA,
+        kPublicKeySetKeyPrologue, sizeof(kPublicKeySetKeyPrologue));
+    if (!loginReplyMatches || !initStringMatches || !initRawMatches || !publicKeySetMatches) {
+        diagWrite([NSString stringWithFormat:
+            @"internal hooks skipped: code signature mismatch uuid_match=%d login_reply=%d init_string=%d init_raw=%d public_key_set=%d",
+            uuidMatches, loginReplyMatches, initStringMatches, initRawMatches, publicKeySetMatches]);
+        return NO;
+    }
+    if (!uuidMatches) {
+        diagWrite(@"LC_UUID differs; exact hook-site instruction signatures match, using validated RVA fallback");
+    }
+
     uintptr_t imageBase = (uintptr_t)header;
     gOriginalOnLoginReply = installArm64InlineHook(
         (void *)(imageBase + kLoginHandlerOnLoginReplyRVA), (void *)diagOnLoginReply,
@@ -290,13 +398,17 @@ static BOOL installBinaryHooks(void) {
     gOriginalInitKeyRaw = installArm64InlineHook(
         (void *)(imageBase + kEncryptionFilterInitKeyRawRVA), (void *)diagInitKeyRaw,
         "EncryptionFilter::initKey(raw)");
-    return gOriginalOnLoginReply || gOriginalInitKeyString || gOriginalInitKeyRaw;
+    gOriginalPublicKeySetKey = installArm64InlineHook(
+        (void *)(imageBase + kPublicKeyCipherSetKeyRVA), (void *)diagPublicKeySetKey,
+        "PublicKeyCipher::setKey");
+    return gOriginalOnLoginReply || gOriginalInitKeyString || gOriginalInitKeyRaw ||
+        gOriginalPublicKeySetKey;
 }
 
 __attribute__((constructor))
 static void initialize_debug_hook(void) {
     @autoreleasepool {
-        diagWrite([NSString stringWithFormat:@"%s loaded; output=%@", kDiagBuild,
+        diagWrite([NSString stringWithFormat:@"%@ loaded; output=%@", kDiagBuild,
                    [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
                     stringByAppendingPathComponent:@"client_diag.log"] ?: @"Documents/client_diag.log"]);
         struct rebinding rebinding = {
