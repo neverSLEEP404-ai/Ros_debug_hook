@@ -17,7 +17,7 @@
 // DIAG_002 validates the code at every hook site. Sideloading may rewrite
 // LC_UUID, so UUID is informational; these instruction signatures are the
 // required build guard before any internal RVA hook is installed.
-static const char *const kDiagBuild = "DIAG_003_RSA_KEY_ROS_IOS_2022";
+static const char *const kDiagBuild = "DIAG_004_PYTHON_STREAM_CURSOR";
 static const uint8_t kExpectedClientUUID[16] = {
     0x43, 0x17, 0x78, 0x11, 0x76, 0x7c, 0x31, 0x59,
     0x82, 0x00, 0xee, 0xc0, 0x13, 0xa1, 0x13, 0x98
@@ -28,6 +28,10 @@ static const uintptr_t kEncryptionFilterInitKeyStringRVA = 0x0091c2e0;
 static const uintptr_t kEncryptionFilterInitKeyRawRVA = 0x0091c448;
 // PublicKeyCipher::setKey(const std::string &) in the matching 2022 client.
 static const uintptr_t kPublicKeyCipherSetKeyRVA = 0x00927a20;
+// Verified from the PythonDataType RTTI/vtable in this Mach-O. The vtable
+// slot resolves to __TEXT,__text RVA 0x008fa210; x0=this, x1=MemoryIStream&,
+// and x8 is the indirect result slot (not x2).
+static const uintptr_t kPythonDataTypeCreateFromStreamRVA = 0x008fa210;
 static const uint8_t kLoginReplyPrologue[] = {
     0xff, 0x83, 0x03, 0xd1, 0xfa, 0x67, 0x09, 0xa9,
     0xf8, 0x5f, 0x0a, 0xa9, 0xf6, 0x57, 0x0b, 0xa9
@@ -47,10 +51,15 @@ static const uint8_t kPublicKeySetKeyPrologue[] = {
     0xff, 0x03, 0x01, 0xd1, 0xf6, 0x57, 0x01, 0xa9,
     0xf4, 0x4f, 0x02, 0xa9, 0xfd, 0x7b, 0x03, 0xa9
 };
+static const uint8_t kPythonDataTypeCreateFromStreamPrologue[] = {
+    0xff, 0x43, 0x01, 0xd1, 0xf6, 0x57, 0x02, 0xa9,
+    0xf4, 0x4f, 0x03, 0xa9, 0xfd, 0x7b, 0x04, 0xa9
+};
 static const size_t kArm64PatchSize = 16;
 
 static os_unfair_lock gFileLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock gRxLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock gPythonTraceLock = OS_UNFAIR_LOCK_INIT;
 static NSString *gDiagPath;
 static struct {
     size_t datagramLength;
@@ -66,6 +75,195 @@ static void (*gOriginalOnLoginReply)(void *, void *);
 static void (*gOriginalInitKeyString)(void *, const void *);
 static void (*gOriginalInitKeyRaw)(void *, uint32_t, const void *);
 static BOOL (*gOriginalPublicKeySetKey)(void *, const void *);
+void *gOriginalPythonDataTypeCreateFromStream;
+
+typedef struct {
+    uint64_t sequence;
+    uintptr_t stream;
+    uintptr_t cursor;
+    uintptr_t end;
+    uintptr_t outSlot;
+    uint8_t nextBytes[32];
+    size_t nextLength;
+    uint8_t error;
+    BOOL valid;
+} PythonTraceEntry;
+
+typedef struct {
+    uintptr_t stream;
+    uintptr_t firstPythonCursor;
+} PythonStreamOrigin;
+
+static PythonTraceEntry gPythonTraceEntries[128];
+static PythonStreamOrigin gPythonStreamOrigins[32];
+static _Atomic uint64_t gPythonCallSequence = 0;
+
+static void diagWrite(NSString *message);
+static NSString *hexBytes(const uint8_t *bytes, size_t length);
+
+static BOOL safeReadMemory(uintptr_t address, void *destination, size_t length) {
+    if (!address || !destination || !length) return NO;
+    mach_vm_size_t copied = 0;
+    kern_return_t result = mach_vm_read_overwrite(
+        mach_task_self(), (mach_vm_address_t)address, (mach_vm_size_t)length,
+        (mach_vm_address_t)(uintptr_t)destination, &copied);
+    return result == KERN_SUCCESS && copied == length;
+}
+
+static BOOL readPythonStreamState(uintptr_t stream, uintptr_t *cursor,
+                                  uintptr_t *end, uint8_t *error) {
+    if (!stream) return NO;
+    uintptr_t current = 0, limit = 0;
+    uint8_t streamError = 0;
+    if (!safeReadMemory(stream + 0x10, &current, sizeof(current)) ||
+        !safeReadMemory(stream + 0x18, &limit, sizeof(limit)) ||
+        !safeReadMemory(stream + 0x08, &streamError, sizeof(streamError)) ||
+        !current || limit < current || limit - current > (1ULL << 30)) return NO;
+    if (cursor) *cursor = current;
+    if (end) *end = limit;
+    if (error) *error = streamError;
+    return YES;
+}
+
+static uintptr_t pythonStreamRelativeOffset(uintptr_t stream, uintptr_t cursor) {
+    uintptr_t offset = 0;
+    os_unfair_lock_lock(&gPythonTraceLock);
+    size_t freeSlot = sizeof(gPythonStreamOrigins) / sizeof(gPythonStreamOrigins[0]);
+    for (size_t i = 0; i < sizeof(gPythonStreamOrigins) / sizeof(gPythonStreamOrigins[0]); ++i) {
+        if (gPythonStreamOrigins[i].stream == stream) {
+            offset = cursor >= gPythonStreamOrigins[i].firstPythonCursor
+                ? cursor - gPythonStreamOrigins[i].firstPythonCursor : 0;
+            os_unfair_lock_unlock(&gPythonTraceLock);
+            return offset;
+        }
+        if (!gPythonStreamOrigins[i].stream && freeSlot == sizeof(gPythonStreamOrigins) / sizeof(gPythonStreamOrigins[0])) freeSlot = i;
+    }
+    if (freeSlot < sizeof(gPythonStreamOrigins) / sizeof(gPythonStreamOrigins[0])) {
+        gPythonStreamOrigins[freeSlot].stream = stream;
+        gPythonStreamOrigins[freeSlot].firstPythonCursor = cursor;
+    }
+    os_unfair_lock_unlock(&gPythonTraceLock);
+    return 0;
+}
+
+__attribute__((used, noinline))
+static uint64_t diagPythonBefore(uintptr_t self, uintptr_t stream, uintptr_t outSlot) {
+    (void)self;
+    uint64_t sequence = atomic_fetch_add_explicit(&gPythonCallSequence, 1, memory_order_relaxed) + 1;
+    PythonTraceEntry entry = {0};
+    entry.sequence = sequence;
+    entry.stream = stream;
+    entry.outSlot = outSlot;
+    entry.valid = readPythonStreamState(stream, &entry.cursor, &entry.end, &entry.error);
+    if (entry.valid) {
+        entry.nextLength = (size_t)((entry.end - entry.cursor) < sizeof(entry.nextBytes)
+            ? entry.end - entry.cursor : sizeof(entry.nextBytes));
+        if (entry.nextLength && !safeReadMemory(entry.cursor, entry.nextBytes, entry.nextLength)) {
+            entry.nextLength = 0;
+        }
+    }
+    uintptr_t relative = entry.valid ? pythonStreamRelativeOffset(stream, entry.cursor) : 0;
+    os_unfair_lock_lock(&gPythonTraceLock);
+    gPythonTraceEntries[sequence % (sizeof(gPythonTraceEntries) / sizeof(gPythonTraceEntries[0]))] = entry;
+    os_unfair_lock_unlock(&gPythonTraceLock);
+    diagWrite([NSString stringWithFormat:
+        @"PythonDataType::createFromStream #%llu before self=0x%lx stream=0x%lx outSlot=0x%lx cursor=0x%lx remaining=%llu relative_to_first_python=%llu error=%u next32=%@",
+        (unsigned long long)sequence, (unsigned long)self, (unsigned long)stream,
+        (unsigned long)outSlot, (unsigned long)entry.cursor,
+        (unsigned long long)(entry.valid ? entry.end - entry.cursor : 0),
+        (unsigned long long)relative, entry.error,
+        hexBytes(entry.nextBytes, entry.nextLength)]);
+    return sequence;
+}
+
+static NSString *pythonObjectTypeName(uintptr_t object) {
+    uintptr_t typeObject = 0;
+    if (!object || !safeReadMemory(object + sizeof(uintptr_t), &typeObject, sizeof(typeObject)) || !typeObject) {
+        return @"null-or-unreadable";
+    }
+    // CPython 2.x PyTypeObject::tp_name follows the 24-byte type header.
+    uintptr_t nameAddress = 0;
+    if (!safeReadMemory(typeObject + 24, &nameAddress, sizeof(nameAddress)) || !nameAddress) {
+        return @"non-null-type-name-unreadable";
+    }
+    char name[96] = {0};
+    size_t length = 0;
+    for (; length < sizeof(name) - 1; ++length) {
+        if (!safeReadMemory(nameAddress + length, &name[length], 1)) return @"non-null-type-name-unreadable";
+        if (name[length] == '\0') break;
+    }
+    return length ? [NSString stringWithUTF8String:name] ?: @"invalid-type-name" : @"empty-type-name";
+}
+
+__attribute__((used, noinline))
+static void diagPythonAfter(uintptr_t self, uintptr_t stream, uintptr_t outSlot,
+                            uintptr_t returnValue, uint64_t sequence) {
+    (void)self;
+    PythonTraceEntry entry = {0};
+    os_unfair_lock_lock(&gPythonTraceLock);
+    entry = gPythonTraceEntries[sequence % (sizeof(gPythonTraceEntries) / sizeof(gPythonTraceEntries[0]))];
+    os_unfair_lock_unlock(&gPythonTraceLock);
+
+    uintptr_t cursorAfter = 0, endAfter = 0;
+    uint8_t errorAfter = 0;
+    BOOL validAfter = readPythonStreamState(stream, &cursorAfter, &endAfter, &errorAfter);
+    uintptr_t consumed = validAfter && entry.valid && cursorAfter >= entry.cursor
+        ? cursorAfter - entry.cursor : 0;
+    uintptr_t resultObject = 0;
+    BOOL outputReadable = outSlot && safeReadMemory(outSlot, &resultObject, sizeof(resultObject));
+    NSString *typeName = outputReadable ? pythonObjectTypeName(resultObject) : @"out-slot-unreadable";
+    BOOL failedUnpickle = [typeName rangeOfString:@"FailedUnpickle" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    BOOL typeReadable = resultObject && ![typeName containsString:@"unreadable"] &&
+        ![typeName isEqualToString:@"empty-type-name"] &&
+        ![typeName isEqualToString:@"invalid-type-name"];
+    diagWrite([NSString stringWithFormat:
+        @"PythonDataType::createFromStream #%llu after return_x0=0x%lx cursor=0x%lx consumed=%llu remaining=%llu error=%u outObject=0x%lx outReadable=%d objectType=%@ result=%@",
+        (unsigned long long)sequence, (unsigned long)returnValue,
+        (unsigned long)cursorAfter, (unsigned long long)consumed,
+        (unsigned long long)(validAfter && endAfter >= cursorAfter ? endAfter - cursorAfter : 0),
+        errorAfter, (unsigned long)resultObject, outputReadable ? 1 : 0,
+        typeName, failedUnpickle ? @"FailedUnpickle" : (typeReadable ? @"valid-PyObject" : (resultObject ? @"non-null-type-unverified" : @"null-PyObject"))]);
+}
+
+// Preserve x8: this method returns its C++ result through the ARM64 indirect
+// result register. The first 16 target bytes are verified PC-independent ops.
+__attribute__((naked)) static void diagPythonCreateFromStream(void) {
+    __asm__ volatile(
+        "sub sp, sp, #0x70\n"
+        "stp x0, x1, [sp, #0x00]\n"
+        "stp x2, x3, [sp, #0x10]\n"
+        "stp x4, x5, [sp, #0x20]\n"
+        "stp x6, x7, [sp, #0x30]\n"
+        "str x8, [sp, #0x40]\n"
+        "stp x29, x30, [sp, #0x60]\n"
+        "mov x29, sp\n"
+        "ldr x0, [sp, #0x00]\n"
+        "ldr x1, [sp, #0x08]\n"
+        "ldr x2, [sp, #0x40]\n"
+        "bl _diagPythonBefore\n"
+        "str x0, [sp, #0x48]\n"
+        "ldp x0, x1, [sp, #0x00]\n"
+        "ldp x2, x3, [sp, #0x10]\n"
+        "ldp x4, x5, [sp, #0x20]\n"
+        "ldp x6, x7, [sp, #0x30]\n"
+        "ldr x8, [sp, #0x40]\n"
+        "adrp x16, _gOriginalPythonDataTypeCreateFromStream@PAGE\n"
+        "ldr x16, [x16, _gOriginalPythonDataTypeCreateFromStream@PAGEOFF]\n"
+        "blr x16\n"
+        "str x0, [sp, #0x50]\n"
+        "str x1, [sp, #0x58]\n"
+        "ldr x0, [sp, #0x00]\n"
+        "ldr x1, [sp, #0x08]\n"
+        "ldr x2, [sp, #0x40]\n"
+        "ldr x3, [sp, #0x50]\n"
+        "ldr x4, [sp, #0x48]\n"
+        "bl _diagPythonAfter\n"
+        "ldr x0, [sp, #0x50]\n"
+        "ldr x1, [sp, #0x58]\n"
+        "ldp x29, x30, [sp, #0x60]\n"
+        "add sp, sp, #0x70\n"
+        "ret\n");
+}
 
 static void diagWrite(NSString *message) {
     @autoreleasepool {
@@ -271,19 +469,18 @@ static void diagOnLoginReply(void *self, void *stream) {
     gLastLoginReply.valid = NO;
     os_unfair_lock_unlock(&gRxLock);
 
-    uint16_t family = 0;
-    memcpy(&family, addressPrefix, sizeof(family));
-    uint16_t port = (uint16_t)(((uint16_t)addressPrefix[2] << 8) | addressPrefix[3]);
+    uint16_t port = (uint16_t)(((uint16_t)addressPrefix[4] << 8) | addressPrefix[5]);
     char parsedIP[INET_ADDRSTRLEN] = "unavailable";
-    inet_ntop(AF_INET, addressPrefix + 4, parsedIP, sizeof(parsedIP));
+    inet_ntop(AF_INET, addressPrefix, parsedIP, sizeof(parsedIP));
     double ageMs = rx.valid ? (CFAbsoluteTimeGetCurrent() - rx.receivedAt) * 1000.0 : -1.0;
     diagWrite([NSString stringWithFormat:
-        @"LoginHandler::onLoginReply parsed_status=0x%02x wire_status=0x%02x udp_len=%zu mercury_payload_len=%zu replyID=0x%08x address_prefix=%@ family_le=%u port_be=%u ip=%s rx_age_ms=%.1f",
+        @"LoginHandler::onLoginReply parsed_status=0x%02x wire_status=0x%02x udp_len=%zu mercury_payload_len=%zu replyID=0x%08x address_bytes=%@ ip=%s port_be=%u reserved=%02x%02x rx_age_ms=%.1f",
         status, rx.valid ? rx.wireStatus : 0xff,
         rx.valid ? rx.datagramLength : 0,
         rx.valid ? rx.mercuryPayloadLength : 0,
         rx.valid ? rx.replyID : 0,
-        hexBytes(addressPrefix, sizeof(addressPrefix)), family, port, parsedIP, ageMs]);
+        hexBytes(addressPrefix, sizeof(addressPrefix)), parsedIP, port,
+        addressPrefix[6], addressPrefix[7], ageMs]);
     }
 }
 
@@ -378,6 +575,10 @@ static BOOL installBinaryHooks(void) {
     BOOL publicKeySetMatches = hookPrologueMatches(
         header, kPublicKeyCipherSetKeyRVA,
         kPublicKeySetKeyPrologue, sizeof(kPublicKeySetKeyPrologue));
+    BOOL pythonCreateMatches = hookPrologueMatches(
+        header, kPythonDataTypeCreateFromStreamRVA,
+        kPythonDataTypeCreateFromStreamPrologue,
+        sizeof(kPythonDataTypeCreateFromStreamPrologue));
     if (!loginReplyMatches || !initStringMatches || !initRawMatches || !publicKeySetMatches) {
         diagWrite([NSString stringWithFormat:
             @"internal hooks skipped: code signature mismatch uuid_match=%d login_reply=%d init_string=%d init_raw=%d public_key_set=%d",
@@ -401,8 +602,16 @@ static BOOL installBinaryHooks(void) {
     gOriginalPublicKeySetKey = installArm64InlineHook(
         (void *)(imageBase + kPublicKeyCipherSetKeyRVA), (void *)diagPublicKeySetKey,
         "PublicKeyCipher::setKey");
+    if (pythonCreateMatches) {
+        gOriginalPythonDataTypeCreateFromStream = installArm64InlineHook(
+            (void *)(imageBase + kPythonDataTypeCreateFromStreamRVA),
+            (void *)diagPythonCreateFromStream,
+            "PythonDataType::createFromStream");
+    } else {
+        diagWrite(@"PythonDataType::createFromStream hook skipped: instruction signature mismatch");
+    }
     return gOriginalOnLoginReply || gOriginalInitKeyString || gOriginalInitKeyRaw ||
-        gOriginalPublicKeySetKey;
+        gOriginalPublicKeySetKey || gOriginalPythonDataTypeCreateFromStream;
 }
 
 __attribute__((constructor))
